@@ -1,7 +1,8 @@
-import json, os, sqlite3, statistics, time, urllib.parse
+import json, math, os, sqlite3, statistics, time, urllib.parse
 from datetime import date, timedelta
 from pathlib import Path
 import requests
+import yfinance as yf
 
 WATCHLIST = [
     {"symbol": "GGG", "name": "Graco Inc.", "market": "US"},
@@ -12,77 +13,77 @@ WATCHLIST = [
     {"symbol": "002003.SZ", "name": "伟星股份", "market": "CN"},
 ]
 
-MOCK_DATA = {
-    "GGG": {"price": 82.5, "mcap": 13.8e9, "cur": "USD", "gm": 0.531, "roe": 0.228, "roic": 0.215, "ocf_ni": 1.12, "da": 0.18, "nd_ebitda": -0.8, "pe": 26.4, "pe_pct": 0.31},
-    "688188.SH": {"price": 186.0, "mcap": 38.2e9, "cur": "CNY", "gm": 0.801, "roe": 0.182, "roic": 0.176, "ocf_ni": 0.96, "da": 0.09, "nd_ebitda": -2.1, "pe": 36.5, "pe_pct": 0.24},
-    "002003.SZ": {"price": 12.4, "mcap": 14.5e9, "cur": "CNY", "gm": 0.412, "roe": 0.168, "roic": 0.155, "ocf_ni": 1.08, "da": 0.33, "nd_ebitda": -0.4, "pe": 19.8, "pe_pct": 0.28},
-}
+def to_yf_symbol(sym, market):
+    if market == "CN" and sym.endswith(".SH"):
+        return sym[:-3] + ".SS"
+    if market == "HK" and sym.endswith(".HK"):
+        code = sym[:-3]
+        return f"{int(code):04d}.HK"
+    return sym
+
+def safe_num(v):
+    if v is None:
+        return None
+    try:
+        f = float(v)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    except Exception:
+        return None
+
+def pick_row(df, keys):
+    if df is None or df.empty:
+        return []
+    for k in keys:
+        if k in df.index:
+            return [safe_num(x) for x in df.loc[k].tolist()]
+    return []
 
 def pct_rank(series, cur):
     v = sorted(x for x in series if x and x > 0)
-    return (sum(1 for x in v if x <= cur) / len(v)) if (len(v) >= 3 and cur and cur > 0) else None
+    return (sum(1 for x in v if x <= cur) / len(v)) if (len(v) >= 5 and cur and cur > 0) else None
 
-def fetch_fmp(sym, market, key):
-    def get(ep, params=None):
-        q = {**(params or {}), "symbol": sym, "apikey": key}
-        time.sleep(0.35)
-        r = requests.get(f"https://financialmodelingprep.com/stable/{ep}", params=q, timeout=20)
-        r.raise_for_status()
-        d = r.json()
-        return d if isinstance(d, list) else []
-    prof = (get("profile") or [None])[0]
-    if not prof:
+def fetch_yf(sym, market):
+    yf_sym = to_yf_symbol(sym, market)
+    t = yf.Ticker(yf_sym)
+    info = t.info or {}
+    price = safe_num(info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose"))
+    mcap = safe_num(info.get("marketCap"))
+    if not (price and mcap):
         return None
-    inc = get("income-statement", {"limit": 3})
-    bs = get("balance-sheet-statement", {"limit": 1})
-    cf = get("cash-flow-statement", {"limit": 1})
-    km = get("key-metrics", {"limit": 5})
-    rt = get("ratios-ttm")
-    gms = [x["grossProfit"] / x["revenue"] for x in inc if x.get("revenue") and x.get("grossProfit") is not None]
-    l_km, l_bs, l_cf, l_inc, l_rt = (km or [{}])[0], (bs or [{}])[0], (cf or [{}])[0], (inc or [{}])[0], (rt or [{}])[0]
-    ni, ocf = l_inc.get("netIncome"), l_cf.get("operatingCashFlow")
-    ta, tl = l_bs.get("totalAssets"), l_bs.get("totalLiabilities")
-    pe = l_rt.get("priceToEarningsRatioTTM") or l_rt.get("peRatioTTM") or l_km.get("peRatio") or (1.0 / l_km["earningsYield"] if l_km.get("earningsYield") and l_km["earningsYield"] > 0 else None)
-    hist_pes = [x.get("peRatio") or (1.0 / x["earningsYield"] if x.get("earningsYield") and x["earningsYield"] > 0 else None) for x in km]
-    return {
-        "price": float(prof.get("price") or 0),
-        "mcap": float(prof.get("marketCap") or prof.get("mktCap") or 0),
-        "cur": prof.get("currency", "USD" if market == "US" else "HKD"),
-        "gm": statistics.mean(gms) if gms else None,
-        "roe": l_rt.get("returnOnEquityTTM") or l_km.get("returnOnEquity") or l_km.get("roe"),
-        "roic": l_km.get("returnOnInvestedCapital") or l_km.get("roic"),
-        "ocf_ni": (ocf / ni) if (ni and ni > 0 and ocf is not None) else None,
-        "da": (tl / ta) if (ta and tl is not None) else None,
-        "nd_ebitda": l_km.get("netDebtToEBITDA"),
-        "pe": pe,
-        "pe_pct": pct_rank(hist_pes, pe),
-    }
 
-def fetch_tushare(sym, token):
-    if not token:
-        return None
-    def q(api, params, fields):
-        time.sleep(0.35)
-        r = requests.post("https://api.tushare.pro", json={"api_name": api, "token": token, "params": params, "fields": fields}, timeout=20)
-        r.raise_for_status()
-        d = r.json().get("data") or {}
-        return [dict(zip(d.get("fields", []), row)) for row in d.get("items", [])]
-    end_dt, start_dt = date.today().strftime("%Y%m%d"), (date.today() - timedelta(days=2555)).strftime("%Y%m%d")
-    daily = q("daily_basic", {"ts_code": sym, "start_date": start_dt, "end_date": end_dt}, "trade_date,close,pe_ttm,total_mv")
-    if not daily:
-        return None
-    fina = q("fina_indicator", {"ts_code": sym, "limit": 12}, "end_date,grossprofit_margin,roe,roic,debt_to_assets,ocfps,eps")
-    ann = [x for x in fina if str(x.get("end_date", "")).endswith("1231")][:3] or fina[:3]
-    lf, pe = (ann or [{}])[0], daily[0].get("pe_ttm")
-    gms = [x["grossprofit_margin"] / 100 for x in ann if x.get("grossprofit_margin") is not None]
+    fin, bs, cf = t.financials, t.balance_sheet, t.cashflow
+    gps = pick_row(fin, ["Gross Profit"])
+    revs = pick_row(fin, ["Total Revenue", "Operating Revenue"])
+    gms = [gp / rv for gp, rv in zip(gps[:3], revs[:3]) if gp is not None and rv and rv > 0]
+    gm_3y = statistics.mean(gms) if gms else safe_num(info.get("grossMargins"))
+
+    nis = pick_row(fin, ["Net Income", "Net Income Common Stockholders"])
+    ocfs = pick_row(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"])
+    ocf_ni = (ocfs[0] / nis[0]) if (nis and ocfs and nis[0] and nis[0] > 0 and ocfs[0] is not None) else None
+
+    tas = pick_row(bs, ["Total Assets"])
+    tls = pick_row(bs, ["Total Liabilities Net Minority Interest", "Total Liab"])
+    da = (tls[0] / tas[0]) if (tas and tls and tas[0] and tls[0] is not None) else None
+
+    ebitdas = pick_row(fin, ["EBITDA", "Normalized EBITDA"])
+    net_debts = pick_row(bs, ["Net Debt"])
+    nd_ebitda = (net_debts[0] / ebitdas[0]) if (net_debts and ebitdas and ebitdas[0] and ebitdas[0] > 0 and net_debts[0] is not None) else None
+
+    roe = safe_num(info.get("returnOnEquity"))
+    roic = None
+    pe = safe_num(info.get("trailingPE"))
+    eps = safe_num(info.get("trailingEps"))
+    pe_pct = None
+    if pe and eps and eps > 0:
+        hist = t.history(period="5y", interval="1mo")
+        if hist is not None and not hist.empty and "Close" in hist:
+            hist_pes = [safe_num(c) / eps for c in hist["Close"].tolist() if safe_num(c)]
+            pe_pct = pct_rank(hist_pes, pe)
+
     return {
-        "price": float(daily[0].get("close") or 0), "mcap": float(daily[0].get("total_mv") or 0) * 1e4, "cur": "CNY",
-        "gm": statistics.mean(gms) if gms else None,
-        "roe": lf["roe"] / 100 if lf.get("roe") is not None else None,
-        "roic": lf["roic"] / 100 if lf.get("roic") is not None else None,
-        "ocf_ni": (lf["ocfps"] / lf["eps"]) if (lf.get("eps") and lf["eps"] > 0 and lf.get("ocfps") is not None) else None,
-        "da": lf["debt_to_assets"] / 100 if lf.get("debt_to_assets") is not None else None,
-        "nd_ebitda": None, "pe": pe, "pe_pct": pct_rank([x.get("pe_ttm") for x in daily[::15]], pe),
+        "price": price, "mcap": mcap, "cur": info.get("currency", "USD"),
+        "gm": gm_3y, "roe": roe, "roic": roic, "ocf_ni": ocf_ni,
+        "da": da, "nd_ebitda": nd_ebitda, "pe": pe, "pe_pct": pe_pct,
     }
 
 def screen(item, d):
@@ -92,11 +93,18 @@ def screen(item, d):
     ocf_ok = d["ocf_ni"] is not None and d["ocf_ni"] >= 0.85
     lev_ok = (d["da"] is not None and d["da"] <= 0.45) or (d["nd_ebitda"] is not None and d["nd_ebitda"] <= 1.5)
     pe_ok = d["pe"] is not None and d["pe"] > 0 and d["pe_pct"] is not None and d["pe_pct"] <= 0.40
-    return all([mcap_ok, gm_ok, ret_ok, ocf_ok, lev_ok, pe_ok])
+    fails = []
+    if not mcap_ok: fails.append("市值")
+    if not gm_ok: fails.append("毛利")
+    if not ret_ok: fails.append("ROE")
+    if not ocf_ok: fails.append("现金流")
+    if not lev_ok: fails.append("负债")
+    if not pe_ok: fails.append(f"PE分位({int((d['pe_pct'] or 0)*100)}%)" if d["pe_pct"] is not None else "PE")
+    return len(fails) == 0, fails
 
 def llm_audit(item, d, key):
     if not key:
-        return f"待接大模型Key（当前毛利{d['gm']*100:.1f}% / PE {d['pe']:.1f}x）"
+        return f"待接大模型Key（毛利{(d['gm'] or 0)*100:.1f}% / PE {(d['pe'] or 0):.1f}x）"
     base = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
     model = os.getenv("LLM_MODEL", "gemini-2.5-pro")
     r = requests.post(
@@ -120,24 +128,25 @@ def send_whatsapp(msg):
     r.raise_for_status()
 
 def main():
-    fmp_key, ts_tok, llm_key = os.getenv("FMP_API_KEY", ""), os.getenv("TUSHARE_TOKEN", ""), os.getenv("LLM_API_KEY", "")
-    demo_mode = not (fmp_key or ts_tok)
+    llm_key = os.getenv("LLM_API_KEY", "")
     today = date.today().isoformat()
-    passed_msgs, rows = [], []
+    passed_msgs, miss_msgs, rows = [], [], []
     for item in WATCHLIST:
         try:
-            d = MOCK_DATA.get(item["symbol"]) if demo_mode else (fetch_tushare(item["symbol"], ts_tok) if item["market"] == "CN" else fetch_fmp(item["symbol"], item["market"], fmp_key))
+            d = fetch_yf(item["symbol"], item["market"])
         except Exception as e:
             print(f"[WARN] {item['symbol']}: {e}")
             continue
         if not d:
             continue
-        ok = screen(item, d)
+        ok, fails = screen(item, d)
         rows.append((today, item["symbol"], item["name"], d["price"], d["pe"], 1 if ok else 0))
+        mcap_s = f"US${d['mcap']/1e9:.1f}B" if item["market"] == "US" else f"{d['mcap']/1e8:.0f}亿{d['cur']}"
         if ok:
             note = llm_audit(item, d, llm_key)
-            mcap_s = f"US${d['mcap']/1e9:.1f}B" if item["market"] == "US" else f"{d['mcap']/1e8:.0f}亿{d['cur']}"
-            passed_msgs.append(f"• {item['name']}({item['symbol']}) {mcap_s}\n  毛利{d['gm']*100:.1f}% | PE {d['pe']:.1f}x({d['pe_pct']*100:.0f}%分位)\n  {note}")
+            passed_msgs.append(f"✅ {item['name']}({item['symbol']}) {mcap_s}\n  毛利{(d['gm'] or 0)*100:.1f}% | ROE {(d['roe'] or 0)*100:.1f}% | PE {(d['pe'] or 0):.1f}x({int((d['pe_pct'] or 0)*100)}%分位)\n  {note}")
+        else:
+            miss_msgs.append(f"• {item['name']}({item['symbol']}) {mcap_s} 缺:{','.join(fails)}")
 
     Path("data").mkdir(exist_ok=True)
     conn = sqlite3.connect("data/buffett_screener.db")
@@ -146,12 +155,12 @@ def main():
     conn.commit()
     conn.close()
 
-    mode_tag = "【演示模式】" if demo_mode else "【实盘扫描】"
-    header = f"📊 电子巴菲特每日初筛 {mode_tag} ({today})\n通过小而美通道: {len(passed_msgs)}/{len(rows)} 只\n"
-    body = "\n\n".join(passed_msgs) if passed_msgs else "今日无标的满足全部6项指标，继续等待。"
+    header = f"📊 电子巴菲特每日初筛 【Yahoo实盘】 ({today})\n通过小而美通道: {len(passed_msgs)}/{len(rows)} 只\n"
+    body = "\n\n".join(passed_msgs) if passed_msgs else "今日无标的满足全部6项指标。"
+    if miss_msgs:
+        body += "\n\n未通过明细：\n" + "\n".join(miss_msgs[:6])
     send_whatsapp((header + "\n" + body)[:1400])
     print("DONE:", len(rows), "scanned,", len(passed_msgs), "passed")
 
 if __name__ == "__main__":
     main()
-    
