@@ -20,36 +20,47 @@ MOCK_DATA = {
 
 def pct_rank(series, cur):
     v = sorted(x for x in series if x and x > 0)
-    return (sum(1 for x in v if x <= cur) / len(v)) if (len(v) >= 5 and cur and cur > 0) else None
+    return (sum(1 for x in v if x <= cur) / len(v)) if (len(v) >= 3 and cur and cur > 0) else None
 
 def fetch_fmp(sym, market, key):
-    def get(p, params=None):
-        q = {**(params or {}), "apikey": key}
+    def get(ep, params=None):
+        q = {**(params or {}), "symbol": sym, "apikey": key}
         time.sleep(0.35)
-        r = requests.get(f"https://financialmodelingprep.com/api/v3/{p}", params=q, timeout=20)
+        r = requests.get(f"https://financialmodelingprep.com/stable/{ep}", params=q, timeout=20)
         r.raise_for_status()
         d = r.json()
         return d if isinstance(d, list) else []
-    prof = (get(f"profile/{sym}") or [None])[0]
+    prof = (get("profile") or [None])[0]
     if not prof:
         return None
-    inc, bs, cf, km, rt = get(f"income-statement/{sym}", {"limit": 3}), get(f"balance-sheet-statement/{sym}", {"limit": 1}), get(f"cash-flow-statement/{sym}", {"limit": 1}), get(f"key-metrics/{sym}", {"limit": 10}), get(f"ratios-ttm/{sym}")
+    inc = get("income-statement", {"limit": 3})
+    bs = get("balance-sheet-statement", {"limit": 1})
+    cf = get("cash-flow-statement", {"limit": 1})
+    km = get("key-metrics", {"limit": 5})
+    rt = get("ratios-ttm")
     gms = [x["grossProfit"] / x["revenue"] for x in inc if x.get("revenue") and x.get("grossProfit") is not None]
     l_km, l_bs, l_cf, l_inc, l_rt = (km or [{}])[0], (bs or [{}])[0], (cf or [{}])[0], (inc or [{}])[0], (rt or [{}])[0]
     ni, ocf = l_inc.get("netIncome"), l_cf.get("operatingCashFlow")
     ta, tl = l_bs.get("totalAssets"), l_bs.get("totalLiabilities")
-    pe = l_rt.get("peRatioTTM") or l_km.get("peRatio")
+    pe = l_rt.get("priceToEarningsRatioTTM") or l_rt.get("peRatioTTM") or l_km.get("peRatio") or (1.0 / l_km["earningsYield"] if l_km.get("earningsYield") and l_km["earningsYield"] > 0 else None)
+    hist_pes = [x.get("peRatio") or (1.0 / x["earningsYield"] if x.get("earningsYield") and x["earningsYield"] > 0 else None) for x in km]
     return {
-        "price": float(prof.get("price") or 0), "mcap": float(prof.get("mktCap") or 0),
+        "price": float(prof.get("price") or 0),
+        "mcap": float(prof.get("marketCap") or prof.get("mktCap") or 0),
         "cur": prof.get("currency", "USD" if market == "US" else "HKD"),
         "gm": statistics.mean(gms) if gms else None,
-        "roe": l_rt.get("returnOnEquityTTM") or l_km.get("roe"), "roic": l_km.get("roic"),
+        "roe": l_rt.get("returnOnEquityTTM") or l_km.get("returnOnEquity") or l_km.get("roe"),
+        "roic": l_km.get("returnOnInvestedCapital") or l_km.get("roic"),
         "ocf_ni": (ocf / ni) if (ni and ni > 0 and ocf is not None) else None,
-        "da": (tl / ta) if (ta and tl is not None) else None, "nd_ebitda": l_km.get("netDebtToEBITDA"),
-        "pe": pe, "pe_pct": pct_rank([x.get("peRatio") for x in km], pe),
+        "da": (tl / ta) if (ta and tl is not None) else None,
+        "nd_ebitda": l_km.get("netDebtToEBITDA"),
+        "pe": pe,
+        "pe_pct": pct_rank(hist_pes, pe),
     }
 
 def fetch_tushare(sym, token):
+    if not token:
+        return None
     def q(api, params, fields):
         time.sleep(0.35)
         r = requests.post("https://api.tushare.pro", json={"api_name": api, "token": token, "params": params, "fields": fields}, timeout=20)
@@ -143,3 +154,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
